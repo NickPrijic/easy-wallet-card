@@ -8,8 +8,10 @@ It has no web service, no hosting, no `webServiceURL`/`authenticationToken`, and
 
 Easy Wallet Card is not affiliated with or endorsed by Apple or any insurer.
 
-Needs Python 3, Pillow (`python3 -m pip install pillow`), the `openssl` CLI, `curl`, and `flock`
+Needs Python 3, Pillow (`python3 -m pip install pillow`), the OpenSSL 3 `openssl` CLI, `curl`, and `flock`
 (Linux: util-linux; macOS: `brew install flock`). `make` is only needed for the tests.
+The tools refuse LibreSSL (the macOS `/usr/bin/openssl`) and OpenSSL 1.x with an error. On macOS run
+`brew install openssl@3` and put `$(brew --prefix openssl@3)/bin` first on your `PATH`.
 
 ## 1. Get a Pass Type ID certificate
 Signing a pass that iPhones accept needs an Apple Developer Program membership.
@@ -30,7 +32,8 @@ Signing a pass that iPhones accept needs an Apple Developer Program membership.
    ```
 
 `keys/`, `out/`, your own cards (everything in `cards/` except the samples and the example files listed in
-`.gitignore`), keys, certs, CSRs, passes and temp dirs are in `.gitignore`. Never commit them.
+`.gitignore`), keys, certs, CSRs, passes, `*.p8` and `*.mobileprovision` files and temp dirs are in
+`.gitignore`, in any letter case (`X.KEY` too, even on a case-sensitive filesystem). Never commit them.
 
 ## 2. Make your card
 Copy `cards/sample-card.json` (or one of the [example cards](#example-cards)), edit the values, and use your own logo.
@@ -50,15 +53,28 @@ Field keys must be unique across all sections. `--logo` is fitted into logo.png 
 ### Example cards
 `cards/examples/` has five starting templates (loyalty, business, Wi-Fi guest, emergency medical info, pet
 reference), each a card JSON plus an original placeholder logo drawn by `cards/examples/make_logos.py`, all with
-made-up data. Copy one to `cards/` before editing; never deliver an example unedited.
+made-up data. Don't edit or build the tracked files in place: copy one to `cards/` first (`cards/` is ignored,
+so your copy stays private), then edit it. Never deliver an example unedited.
 
-| card | build command |
-|---|---|
-| Loyalty (Code128) | `./finish.sh --card cards/examples/loyalty-card.json --logo cards/examples/loyalty-logo.png --keys keys --out out/loyalty.pkpass` |
-| Business card | `./finish.sh --card cards/examples/business-card.json --logo cards/examples/business-logo.png --keys keys --out out/business.pkpass` |
-| Wi-Fi guest | `./finish.sh --card cards/examples/wifi-guest-card.json --logo cards/examples/wifi-guest-logo.png --keys keys --out out/wifi-guest.pkpass` |
-| Emergency medical info | `./finish.sh --card cards/examples/medical-card.json --logo cards/examples/medical-logo.png --keys keys --out out/medical.pkpass` |
-| Pet reference | `./finish.sh --card cards/examples/pet-card.json --logo cards/examples/pet-logo.png --keys keys --out out/pet.pkpass` |
+The examples' `serialNumber` values (`00000000-0000-4000-8000-00000000000N`) are fixed template values, so the
+tests can tell the shipped files apart from edited ones. When you copy an example, put a fresh random UUID in
+`serialNumber` (`python3 -c 'import uuid; print(uuid.uuid4())'`).
+
+For example, for the loyalty card:
+```
+cp cards/examples/loyalty-card.json cards/loyalty-card.json
+cp cards/examples/loyalty-logo.png cards/loyalty-logo.png
+# edit cards/loyalty-card.json: your values, and a fresh UUID in serialNumber
+./finish.sh --card cards/loyalty-card.json --logo cards/loyalty-logo.png --keys keys --out out/loyalty.pkpass
+```
+
+| card | template (copy both files to `cards/`) | build your copy |
+|---|---|---|
+| Loyalty (Code128) | `cards/examples/loyalty-card.json`, `loyalty-logo.png` | `./finish.sh --card cards/loyalty-card.json --logo cards/loyalty-logo.png --keys keys --out out/loyalty.pkpass` |
+| Business card | `cards/examples/business-card.json`, `business-logo.png` | `./finish.sh --card cards/business-card.json --logo cards/business-logo.png --keys keys --out out/business.pkpass` |
+| Wi-Fi guest | `cards/examples/wifi-guest-card.json`, `wifi-guest-logo.png` | `./finish.sh --card cards/wifi-guest-card.json --logo cards/wifi-guest-logo.png --keys keys --out out/wifi-guest.pkpass` |
+| Emergency medical info | `cards/examples/medical-card.json`, `medical-logo.png` | `./finish.sh --card cards/medical-card.json --logo cards/medical-logo.png --keys keys --out out/medical.pkpass` |
+| Pet reference | `cards/examples/pet-card.json`, `pet-logo.png` | `./finish.sh --card cards/pet-card.json --logo cards/pet-logo.png --keys keys --out out/pet.pkpass` |
 
 Only the two samples and these example files are tracked; anything else you put in `cards/` or
 `cards/examples/` stays ignored.
@@ -94,7 +110,9 @@ Or run the two steps yourself:
 AirDrop or email the `.pkpass` to your iPhone and tap it to add it to Wallet.
 
 ## What verifypass checks
-- The zip is flat with no duplicates. The manifest lists exactly the payload files, and every SHA-1 matches.
+- The zip is flat with no duplicates, at most 64 files and at most 32 MiB uncompressed. If not, it stops
+  there with RESULT FAILED and extracts nothing (a `.pkpass` you didn't build is untrusted input).
+- The manifest lists exactly the payload files, and every SHA-1 matches.
 - The CMS signature over manifest.json verifies, and it carries a signingTime.
 - With `--root` and `--wwdr` (required unless `--no-chain`):
   - Both certs must match Apple's pinned SHA-256 values. `--test-unpinned-chain` turns off only this pin,
@@ -118,13 +136,21 @@ AirDrop or email the `.pkpass` to your iPhone and tap it to add it to Wallet.
 
 `finish.sh` exits 0 (READY, installed at `--out`), 1 (failed, nothing installed), 2 (usage error) or
 4 (TEST BUILD with `--test-unpinned-chain`, left at the `.TEST-UNPINNED.pkpass` name, not Apple-verified).
+It installs only on verifypass exit 0 (or exit 3 for a test build); any other verifypass code fails the run.
+On SIGHUP, SIGINT, SIGQUIT or SIGTERM it exits 129, 130, 131 or 143.
+`fetch-apple-certs.sh` exits 0 (both pins match), 1 (pin mismatch), 2 (usage) or curl's own code on a failed
+download (6 DNS failure, 22 HTTP error). It checks the SHA-256 before the file gets its final name and mode.
 
 ## Privacy
 `makepass.py` opens the private key exactly once, with `O_NOFOLLOW` and `O_NOCTTY`, checks that open file
 (a regular file that group and others can't read), and hands it to `openssl` as `/dev/fd/N`. It is never
 reopened by path, so swapping the file mid-run can't change which key signs. `finish.sh` never opens the key.
-The tools refuse a key file that is a symlink, or whose path goes through a symlinked directory (for example a
-`keys/` that is a symlink). Root-owned system links such as macOS `/tmp` and `/var` are allowed. The tools
+The tools refuse a key file that is a symlink, a path that ends in `/`, or a path that goes through a symlinked
+directory (for example a `keys/` that is a symlink). Root-owned system links such as macOS `/tmp` and `/var`
+are allowed when you aren't root, but the kernel never follows them for us: the link is read and its target is
+walked one directory at a time with the same checks, so a symlink planted behind it is still refused. The key
+and the directory holding it must be owned by you; every other directory on the path must be owned by you or
+by root. The tools
 never read, pipe or print the key's contents. Outputs are written mode 600. Temp files live in private
 dirs next to the output, never in /tmp. `makepass.py` prints no field values.
 
