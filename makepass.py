@@ -66,50 +66,66 @@ def key_arg(fd):
     return f"/dev/fd/{fd}"
 
 
+def _parts(path):
+    return [p for p in path.split("/") if p and p != "."]
+
+
+MAX_LINKS = 8
+
+
 def open_key(path, open_file=True):
     """Open the private key exactly once, without following a symlink anywhere on its path.
 
-    Every directory component is opened relative to the previous one with O_NOFOLLOW (so a symlinked keys/ dir
-    or any symlinked parent is refused). Root-owned system links are allowed when we aren't root. The key file
-    itself is opened with O_NOFOLLOW | O_NOCTTY | O_NONBLOCK, then fstat-checked on that fd. When open_file is
-    False (finish.sh pre-check), directories are walked the same way and the final component is only lstat'd.
+    Every directory component is lstat'd and opened relative to the previous one with O_NOFOLLOW (so a
+    symlinked keys/ dir or any symlinked parent is refused). A root-owned system link (when we aren't root) is
+    not handed to the kernel: its target is read and walked the same way, component by component. Every
+    directory must be owned by root or by us; the key's own directory and the key must be owned by us. The key
+    file itself is opened with O_NOFOLLOW | O_NOCTTY | O_NONBLOCK, then fstat-checked on that fd. When
+    open_file is False (finish.sh pre-check), directories are walked the same way and the final component is
+    only lstat'd.
     """
     if not path:
         raise KeyRefused("key path is empty")
-    while len(path) > 1 and path.endswith("/"):
-        path = path[:-1]
-    if os.path.isabs(path):
-        cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-        rest = [p for p in path.lstrip("/").split("/") if p and p != "."]
-    else:
-        cur_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
-        rest = [p for p in path.split("/") if p and p != "."]
+    if path.endswith("/"):
+        raise KeyRefused(f"key path {path} ends in '/'; point --key at the key file")
+    euid = os.geteuid()
+    cur_fd = os.open("/" if os.path.isabs(path) else ".", os.O_RDONLY | os.O_DIRECTORY)
+    todo = _parts(path)
     dir_fds = [cur_fd]
     kfd = None
+    links = 0
     try:
-        if not rest:
+        if not todo:
             raise KeyRefused(f"key path {path} did not end in a file")
-        *dirs, final = rest
-        for name in dirs:
+        final = todo.pop()
+        while todo:
+            name = todo.pop(0)
             try:
                 st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
             except FileNotFoundError:
                 raise KeyRefused(f"key path component {name!r} not found") from None
             except OSError as e:
                 raise KeyRefused(f"key path component {name!r}: {e.strerror}") from None
-            if stat.S_ISLNK(st.st_mode) and not _system_link(st):
-                raise KeyRefused(
-                    f"key directory {name} is a symlink; keep the key in a real directory "
-                    f"(no symlinked parents on the key's path)")
-            flags = os.O_RDONLY | os.O_DIRECTORY
-            if stat.S_ISLNK(st.st_mode) and _system_link(st):
-                pass  # follow this one system link
-            else:
-                if not stat.S_ISDIR(st.st_mode):
-                    raise KeyRefused(f"key path component {name!r} is not a directory")
-                flags |= os.O_NOFOLLOW
+            if stat.S_ISLNK(st.st_mode):
+                if not _system_link(st):
+                    raise KeyRefused(
+                        f"key directory {name} is a symlink; keep the key in a real directory "
+                        f"(no symlinked parents on the key's path)")
+                links += 1
+                if links > MAX_LINKS:
+                    raise KeyRefused(f"too many system symlinks on key path {path}")
+                target = os.readlink(name, dir_fd=cur_fd)
+                if target.startswith("/"):
+                    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+                    dir_fds.append(cur_fd)
+                todo[:0] = _parts(target)
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                raise KeyRefused(f"key path component {name!r} is not a directory")
+            if st.st_uid not in (0, euid):
+                raise KeyRefused(f"key directory {name} is owned by another user (uid {st.st_uid})")
             try:
-                next_fd = os.open(name, flags, dir_fd=cur_fd)
+                next_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
             except OSError as e:
                 if e.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise KeyRefused(
@@ -118,6 +134,8 @@ def open_key(path, open_file=True):
                 raise KeyRefused(f"key directory {name}: {e.strerror}") from None
             dir_fds.append(next_fd)
             cur_fd = next_fd
+        if os.fstat(cur_fd).st_uid != euid:
+            raise KeyRefused(f"the directory holding key file {path} must be owned by you")
         try:
             st = os.stat(final, dir_fd=cur_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -130,6 +148,8 @@ def open_key(path, open_file=True):
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
                 raise KeyRefused(
                     f"key file {path} must be a regular file readable only by you; chmod 600 it first")
+            if st.st_uid != euid:
+                raise KeyRefused(f"key file {path} must be owned by you")
             return None
         try:
             kfd = os.open(final, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK, dir_fd=cur_fd)
@@ -150,10 +170,34 @@ def open_key(path, open_file=True):
         os.close(kfd)
         raise KeyRefused(
             f"key file {path} must be a regular file readable only by you; chmod 600 it first")
+    if st.st_uid != euid:
+        os.close(kfd)
+        raise KeyRefused(f"key file {path} must be owned by you")
     flags = fcntl.fcntl(kfd, fcntl.F_GETFL)
     fcntl.fcntl(kfd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
     os.lseek(kfd, 0, os.SEEK_SET)
     return kfd
+
+
+def openssl3_error(version=None):
+    """None if `openssl version` reports OpenSSL 3 or later; otherwise the error to show.
+    LibreSSL (macOS /usr/bin/openssl) and OpenSSL 1.x lack -no-CAstore and are refused."""
+    if version is None:
+        try:
+            version = subprocess.run(["openssl", "version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True).stdout
+        except OSError:
+            return "the openssl command was not found; install OpenSSL 3 (macOS: brew install openssl@3)"
+    version = version.strip()
+    m = re.match(r"OpenSSL (\d+)\.", version)
+    if m and int(m.group(1)) >= 3:
+        return None
+    hint = ("put OpenSSL 3 first on PATH (macOS: brew install openssl@3, then "
+            "export PATH=\"$(brew --prefix openssl@3)/bin:$PATH\")")
+    if version.startswith("LibreSSL"):
+        return f"LibreSSL is not supported ({version[:40]}); {hint}"
+    return f"OpenSSL 3 or later is required (found {version[:40] or 'no version'}); {hint}"
+
 
 def cert_to_pem(src, dst):
     """Accept DER (.cer from Apple) or PEM; write PEM (public cert only)."""
@@ -298,6 +342,9 @@ def main():
     ap.add_argument("--out", required=True, help="output .pkpass path (written mode 600)")
     a = ap.parse_args()
 
+    err = openssl3_error()
+    if err:
+        die(err)
     for p in (a.card, a.logo, a.cert, a.key, a.wwdr) + ((a.icon,) if a.icon else ()):
         if not os.path.isfile(p):
             die(f"not found: {p}")

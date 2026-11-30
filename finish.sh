@@ -64,6 +64,9 @@ NO_DEFAULT_TRUST=(-no-CApath -no-CAfile -no-CAstore)
 
 die() { echo "finish: $*" >&2; exit 1; }
 command -v flock >/dev/null 2>&1 || die "flock(1) is required (macOS: brew install flock)"
+osslerr=$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import makepass
+e = makepass.openssl3_error()
+if e: print(e); sys.exit(1)' "$HERE" 2>&1) || die "${osslerr:-OpenSSL 3 is required}"
 for f in "$CARD" "$LOGO" ${ICON:+"$ICON"}; do [ -f "$f" ] || die "not found: $f"; done
 [ -f "$CER" ] || die "missing $CER (save Apple's downloaded pass.cer there)"
 [ -f "$KEY" ] || die "missing $KEY"

@@ -19,6 +19,8 @@ WWDR_G4_SHA256 = "ea4757885538dd8cb59ff4556f676087d83c85e70902c122e42c0808b5bce1
 APPLE_ROOT_SHA256 = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
 WWDR_G4_DN = "C=US,O=Apple Inc.,OU=G4,CN=Apple Worldwide Developer Relations Certification Authority"  # RFC2253 order
 NO_DEFAULT_TRUST = ["-no-CApath", "-no-CAfile", "-no-CAstore"]
+MAX_ENTRIES = 64
+MAX_UNCOMPRESSED = 32 * 1024 * 1024  # zip-bomb cap for the whole archive
 # openssl must not pick up trust anchors from the environment
 ENV = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_DIR", "SSL_CERT_FILE")}
 
@@ -38,6 +40,10 @@ def _on_signal(signum, _frame):
 
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+class Stop(Exception):
+    """A failed check that makes every later step unsafe (nothing is extracted)."""
 
 
 def check(cond, msg):
@@ -98,6 +104,11 @@ def main():
         ap.error("--root and --wwdr are required (or pass --no-chain to explicitly skip the trust chain)")
     if a.no_chain and a.test_unpinned_chain:
         ap.error("--test-unpinned-chain needs --root/--wwdr")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from makepass import openssl3_error
+    err = openssl3_error()
+    if err:
+        sys.exit(f"verifypass: error: {err}")
     os.umask(0o077)
     atexit.register(_cleanup)
     for sg in SIGNALS:
@@ -113,8 +124,14 @@ def main():
     try:
         with zipfile.ZipFile(a.pkpass) as z:
             names = z.namelist()
-            check(all("/" not in n and n not in ("", ".", "..") for n in names) and len(names) == len(set(names)),
-                  f"flat archive, no duplicates, {len(names)} files: {', '.join(sorted(names))}")
+            flat = all("/" not in n and "\\" not in n and n not in ("", ".", "..") for n in names)
+            check(flat and len(names) == len(set(names)) and len(names) <= MAX_ENTRIES,
+                  f"flat archive, no duplicates, at most {MAX_ENTRIES} files, {len(names)} files: "
+                  f"{', '.join(sorted(names))}")
+            total = sum(i.file_size for i in z.infolist())
+            check(total <= MAX_UNCOMPRESSED, f"uncompressed size {total} bytes <= {MAX_UNCOMPRESSED}")
+            if not ok_all:
+                raise Stop()
             z.extractall(pk)
         for req in ("pass.json", "manifest.json", "signature", "icon.png"):
             check(req in names, f"has {req}")
@@ -196,6 +213,8 @@ def main():
                 v = str(f.get("value", ""))
                 shown = repr(v) if (redact is not None and f["key"] not in redact) else f"<{len(v)} chars>"
                 print(f"FIELD {sec}.{f['key']} [{f.get('label', '')}] = {shown}")
+    except Stop:
+        pass
     finally:
         _cleanup()
     if not ok_all:

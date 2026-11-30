@@ -1,20 +1,23 @@
 # Private material: never commit keys, certs, passes or build output
-*.key
-*.pem
-*.p12
-*.pkpass
-*.cer
-*.csr
-*.jks
-*.keystore
-keystore.properties
-local.properties
-*.certSigningRequest
-*.crt
-*.der
-*.pfx
-keys/
-out/
+# Case-insensitive on purpose: X.KEY or x.P12 must be ignored on a case-sensitive filesystem too
+*.[kK][eE][yY]
+*.[pP][eE][mM]
+*.[pP]12
+*.[pP]8
+*.[pP][kK][pP][aA][sS][sS]
+*.[cC][eE][rR]
+*.[cC][sS][rR]
+*.[jJ][kK][sS]
+*.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[cC][eE][rR][tT][sS][iI][gG][nN][iI][nN][gG][rR][eE][qQ][uU][eE][sS][tT]
+*.[cC][rR][tT]
+*.[dD][eE][rR]
+*.[pP][fF][xX]
+*.[mM][oO][bB][iI][lL][eE][pP][rR][oO][vV][iI][sS][iI][oO][nN]
+[kK][eE][yY][sS][tT][oO][rR][eE].[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS]
+[lL][oO][cC][aA][lL].[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS]
+[kK][eE][yY][sS]/
+[oO][uU][tT]/
 # Your own cards hold member IDs: only the samples are tracked
 cards/*
 !cards/sample-card.json
@@ -42,5 +45,5 @@ __pycache__/
 *.pyc
 
 # finish.sh / lock files at the repo root
-.lock
-*.lock
+.[lL][oO][cC][kK]
+*.[lL][oO][cC][kK]
